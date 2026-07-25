@@ -53,7 +53,8 @@ class CUDABezierRenderer(nn.Module):
             t_new[:, -1] = 1.0
         return t_new.view(N, self.steps + 1, 1)
 
-    def forward(self, cp_batch, thickness_batch, color_batch, opacity_batch, tau, sigma_edge):
+    def forward(self, cp_batch, thickness_batch, color_batch, opacity_batch, tau, sigma_edge,
+                edge_offset=0.0):
         # (保留原本前向传播的所有代码，包含对 project_strokes_2d 和 rasterize_strokes 的调用)
         num_curves = cp_batch.shape[0]
         t = self._adaptive_t(cp_batch)
@@ -66,6 +67,15 @@ class CUDABezierRenderer(nn.Module):
         pts_left = pts[:, :-1, :]
         pts_right = pts[:, 1:, :]
         mus = (pts_left + pts_right) / 2.0
+
+        # 边缘偏移：将 APG 中心从曲线中线移到边界（法向量反方向）
+        if edge_offset != 0.0:
+            AB_n = pts_right - pts_left  # (N, steps, 2) in [0,1]
+            L_n = torch.sqrt(torch.sum(AB_n**2, dim=-1, keepdim=True) + 1e-8)
+            tang_n = AB_n / L_n
+            normals = torch.stack([-tang_n[..., 1], tang_n[..., 0]], dim=-1)  # 法向
+            shift = normals * (thickness_batch.unsqueeze(1).unsqueeze(1) * edge_offset)
+            mus = mus - shift  # 反法向偏移：贴到边界
 
         pts_px = pts * self.res_tensor
         pts_left_px = pts_px[:, :-1, :]
@@ -100,6 +110,12 @@ class CUDABezierRenderer(nn.Module):
         t_caps = torch.tensor([0.0, 1.0], device=self.device).view(1, -1, 1)
         caps_mu = (1-t_caps)**3 * p0 + 3*(1-t_caps)**2 * t_caps * p1 + 3*(1-t_caps)*t_caps**2 * p2 + t_caps**3 * p3
         dp_caps = 3*(1-t_caps)**2 * (p1 - p0) + 6*(1-t_caps)*t_caps * (p2 - p1) + 3*t_caps**2 * (p3 - p2)
+        if edge_offset != 0.0:
+            dp_caps_n = torch.sqrt(torch.sum(dp_caps**2, dim=-1, keepdim=True) + 1e-8)
+            caps_tang_n = dp_caps / dp_caps_n
+            caps_normals = torch.stack([-caps_tang_n[..., 1], caps_tang_n[..., 0]], dim=-1)
+            caps_shift = caps_normals * (thickness_batch.unsqueeze(1).unsqueeze(1) * edge_offset)
+            caps_mu = caps_mu - caps_shift
         dp_caps_px = dp_caps * self.res_tensor
         dp_caps_norm = torch.sqrt(torch.sum(dp_caps_px**2, dim=-1, keepdim=True) + 1e-8)
         caps_tangents = dp_caps_px / dp_caps_norm

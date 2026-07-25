@@ -11,11 +11,12 @@ class Config:
     # 🌟 图像下采样配置 (例如 0.5 表示宽高减半；1.0 表示使用原图)
     DOWNSAMPLE_SCALE = 0.5             
     
-    # 曲线容量与分层释放配置
+    # 曲线容量与分层释放配置（层次化/渐进增长默认开启：少曲线打底→逐步加曲线抠细节，
+    # 显著加速收敛 + 提升终值。INITIAL→TARGET 按 RELEASE_INTERVAL 逐步释放）
     TARGET_CURVES = 2048
-    INITIAL_CURVES = 2048
-    RELEASE_INTERVAL = 99999999
-    CURVES_PER_RELEASE = 256
+    INITIAL_CURVES = 128
+    RELEASE_INTERVAL = 500
+    CURVES_PER_RELEASE = 128
     
     # 优化器配置
     NUM_EPOCHS = 5000
@@ -31,9 +32,9 @@ class Config:
     LAMBDA_W = 10.0
     LAMBDA_OPL1 = 0.005
     SNAKE_W = 100
-    L1_WEIGHT = 1.0
+    L1_WEIGHT = 0.0
     L2_WEIGHT = 1.0
-    SSIM_WEIGHT = 1.0
+    SSIM_WEIGHT = 0.0
     
     # 动态拓扑控制 (Prune & Densify)
     DENSIFY = True
@@ -42,7 +43,7 @@ class Config:
     # densify 从不运行（所有消融其实跑的是静态曲线）。改为 500，让 densify 在 500..4500 期间生效，
     # 给 GVF 一个结构通道（新曲线可沿边缘切向定向、落点）。
     STOP_BEFORE = 500
-    SIGMA_START = 0.002
+    SIGMA_START = 0.01
     SIGMA_END = 0.0001
     TAU_OP_START = 0.02
     TAU_OP_END = 0.002

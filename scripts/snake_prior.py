@@ -1,6 +1,60 @@
 import torch
 import torch.nn.functional as F
 import math
+import cv2
+import numpy as np
+
+
+def l0_smooth(img_tensor, lam=0.02, max_iter=30, beta_ratio=2.0):
+    """L0 梯度最小化平滑 (Xu et al. 2011).
+    保留强边缘的同时移除低幅度纹理噪声，适合 GVF 前预处理。
+
+    参数:
+      img_tensor: (1, 1, H, W) 灰度图
+      lam:        L0 正则强度，越大越平滑 (建议 0.005~0.05)
+      max_iter:   最大迭代次数
+      beta_ratio: beta 倍增系数
+    返回:
+      smoothed: (1, 1, H, W)
+    """
+    _, _, H, W = img_tensor.shape
+    device = img_tensor.device
+    # FFT 分母的拉普拉斯算子
+    fy = torch.fft.fftfreq(H, device=device).view(-1, 1)
+    fx = torch.fft.fftfreq(W, device=device).view(1, -1)
+    # ∂x 和 ∂y 的傅里叶域乘子
+    otf_dx = (torch.exp(2j * math.pi * fx) - 1.0)  # (1, W)  → broadcast to (H, W)
+    otf_dy = (torch.exp(2j * math.pi * fy) - 1.0)  # (H, 1)
+    denom_base = otf_dx.abs() ** 2 + otf_dy.abs() ** 2  # |F(∂x)|² + |F(∂y)|²
+
+    S = img_tensor.clone()
+    beta = lam * beta_ratio
+    beta_max = 1e5
+    ft_I = torch.fft.fft2(img_tensor)
+    N = 1.0 / float(H * W)
+
+    for it in range(max_iter):
+        if beta > beta_max:
+            break
+        # a. 梯度
+        h = S[:, :, :, 1:] - S[:, :, :, :-1]  # (1,1,H,W-1)
+        v = S[:, :, 1:, :] - S[:, :, :-1, :]  # (1,1,H-1,W)
+        # pad 到 (H,W)
+        h = F.pad(h, (1, 0, 0, 0))  # pad left
+        v = F.pad(v, (0, 0, 1, 0))  # pad top
+        # b. 硬阈值：|g|² < lam/beta → 梯度置零
+        g2 = h ** 2 + v ** 2
+        mask = (g2 < lam / beta).float()
+        h = h * (1.0 - mask)
+        v = v * (1.0 - mask)
+        # c. FFT 重建
+        ft_div = otf_dx * torch.fft.fft2(h) + otf_dy * torch.fft.fft2(v)
+        denom = 1.0 + beta * denom_base
+        S = torch.fft.ifft2((ft_I + beta * ft_div) / denom.unsqueeze(0).unsqueeze(0)).real
+        # d. 增大 beta
+        beta *= beta_ratio
+    return S
+
 
 class SnakePrior:
     @staticmethod
@@ -20,7 +74,8 @@ class SnakePrior:
         return gaussian_kernel.view(1, 1, kernel_size, kernel_size).to(device)
 
     @staticmethod
-    def compute_prior_gradient(target_img_tensor, kernel_size=21, sigma=5.0, normalize='global'):
+    def compute_prior_gradient(target_img_tensor, kernel_size=21, sigma=5.0,
+                               normalize='global', l0_lam=0.0):
         """
         接口1：计算全图的先验梯度引力场
         target_img_tensor: 目标图像 (3, H, W)
@@ -41,7 +96,11 @@ class SnakePrior:
             gray_img = gray_img.unsqueeze(0).unsqueeze(0) # (1, 1, H, W)
         else:
             gray_img = target_img_tensor.unsqueeze(0) if target_img_tensor.dim() == 3 else target_img_tensor
-            
+
+        # 1.5 L0 梯度最小化平滑（去纹理、保留强边缘）
+        if l0_lam > 0:
+            gray_img = l0_smooth(gray_img, lam=l0_lam)
+
         # 2. 高斯平滑扩散边缘 (让曲线在远处也能感受到拉力)
         gaussian_k = SnakePrior.get_gaussian_kernel(kernel_size, sigma, device)
         pad = kernel_size // 2
@@ -97,5 +156,34 @@ class SnakePrior:
         # f.detach() 切断引力场的梯度，使其纯粹作为方向指示器。
         # 最小化 (-f * mu) 相当于迫使 mu 向 f 的方向移动。
         loss = -torch.mean(torch.sum(sampled_forces.detach() * mu_tensor, dim=-1))
-        
+
         return loss
+
+    # ================= 强化 GVF（distance 模式）=================
+    @staticmethod
+    def compute_edge_distance(target_img_tensor):
+        """边缘距离场：每像素到最近边缘的距离（归一化 [0,1]），形状 (1,1,H,W)。
+        与 force 场对比：force=∇E 是"近强远弱"；距离场梯度是【单位幅值、恒指向最近边缘】
+        → 拉力不随距离衰减，曲线找边更快（强化版，用于测是否能加速收敛）。"""
+        device = target_img_tensor.device
+        if target_img_tensor.dim() == 3 and target_img_tensor.shape[0] == 3:
+            gray = 0.299 * target_img_tensor[0] + 0.587 * target_img_tensor[1] + 0.114 * target_img_tensor[2]
+        else:
+            gray = target_img_tensor
+        g = (gray.detach().cpu().numpy() * 255).astype(np.uint8)
+        edges = cv2.Canny(g, 80, 160)
+        inv = (edges == 0).astype(np.uint8) * 255        # 边缘=0(目标)，其余=255
+        dist = cv2.distanceTransform(inv, cv2.DIST_L2, 3)  # 每像素到最近边缘的距离
+        dist = dist / (dist.max() + 1e-8)                  # 归一化 [0,1]
+        return torch.from_numpy(dist.astype(np.float32))[None, None].to(device)
+
+    @staticmethod
+    def compute_loss_distance(mu_tensor, dist_field):
+        """强化 GVF loss：最小化微元到最近边缘的平均距离。
+        标量场、单调，梯度单位幅值指向最近边缘 → 无 force 场"远处弱"的衰减，拉力均匀且强。
+        注：loss 量级（~0.1-0.5）远大于 force 版（~1e-3），snake_w 需相应调小（如 0.1-1.0）。"""
+        if mu_tensor is None or mu_tensor.shape[0] == 0:
+            return torch.tensor(0.0, device=dist_field.device)
+        mu_grid = (mu_tensor * 2.0 - 1.0).view(1, -1, 1, 2)
+        d = F.grid_sample(dist_field, mu_grid, align_corners=False)  # (1,1,N,1)
+        return d.mean()
