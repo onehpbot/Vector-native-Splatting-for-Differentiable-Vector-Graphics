@@ -56,6 +56,11 @@ class CUDABezierRenderer(nn.Module):
     def forward(self, cp_batch, thickness_batch, color_batch, opacity_batch, tau, sigma_edge,
                 edge_offset=0.0):
         # (保留原本前向传播的所有代码，包含对 project_strokes_2d 和 rasterize_strokes 的调用)
+        # 强制输入对齐到渲染设备（兼容新版 torch 严格的设备检查，防止上游 densify/gvf 产生 CPU 张量）
+        cp_batch = cp_batch.to(self.device)
+        thickness_batch = thickness_batch.to(self.device)
+        color_batch = color_batch.to(self.device)
+        opacity_batch = opacity_batch.to(self.device)
         num_curves = cp_batch.shape[0]
         t = self._adaptive_t(cp_batch)
         p0 = cp_batch[:, 0:1, :]
