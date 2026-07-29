@@ -29,9 +29,6 @@ python scripts/main.py \
     --data_dir /path/to/images \
     --exp_name my_experiment \
     --target_curves 2048 \
-    --snake_w 50 \
-    --gvf_guided_densify 1 \
-    --seed 42
 ```
 
 **Requirements:** Python 3.10, PyTorch 2.5+, CUDA 12.1, gsplat (modified), kornia, scipy, Pillow.
