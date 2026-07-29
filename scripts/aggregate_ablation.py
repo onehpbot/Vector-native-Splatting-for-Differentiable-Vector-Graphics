@@ -148,12 +148,18 @@ def main():
     if img_trace:
         for n in names:
             arrs = [np.asarray(traces[n][im]["psnr"], float)[:Lmin] for im in img_trace]
-            psnr[n] = np.array(arrs); auc[n] = _trap(psnr[n], it, axis=1).mean()
-        log(f"\n—— 收敛 (n={len(img_trace)} 图) ——")
+            psnr[n] = np.array(arrs)
+            auc[n] = _trap(psnr[n], it, axis=1).mean()
+        # 归一化：AUC / (PSNR_baseline_final × T)，统一分母保持排序
+        psnr_ref_final = psnr[ref][:, -1].mean()
+        total_area_ref = psnr_ref_final * it[-1]
+        for n in names:
+            auc[n] = auc[n] / total_area_ref
+        log(f"\n—— 收敛 (n={len(img_trace)} 图, AUC / (PSNR_ref_final × T), ref={ref}) ——")
         log(f"  {'cond':<12}{'AUC':>10}{'PSNR@1000':>12}{'PSNR@2000':>12}{'PSNR@终':>10}")
         for n in names:
             i1 = int(np.argmin(np.abs(it - 1000))); i2 = int(np.argmin(np.abs(it - 2000)))
-            log(f"  {n:<12}{auc[n]:>10.0f}{psnr[n][:,i1].mean():>12.3f}{psnr[n][:,i2].mean():>12.3f}{psnr[n][:,-1].mean():>10.3f}")
+            log(f"  {n:<12}{auc[n]:>10.4f}{psnr[n][:,i1].mean():>12.3f}{psnr[n][:,i2].mean():>12.3f}{psnr[n][:,-1].mean():>10.3f}")
     norm = {n: (psnr[n] / psnr[n][:, -1:]) for n in names} if img_trace else {}
 
     # 训练耗时 OPT(min)（每图已记入 CSV）
@@ -238,7 +244,7 @@ def main():
             log(hdr)
             for n in start_conds:
                 i1 = int(np.argmin(np.abs(it - 1000))); i2 = int(np.argmin(np.abs(it - 2000)))
-                row = f"  {n:<14}{auc[n]:>10.0f}{psnr[n][:, i1].mean():>12.3f}{psnr[n][:, i2].mean():>12.3f}"
+                row = f"  {n:<14}{auc[n]:>10.4f}{psnr[n][:, i1].mean():>12.3f}{psnr[n][:, i2].mean():>12.3f}"
                 if opt:
                     row += f"{opt[n][0]:>9.2f}±{opt[n][1]:.2f}"
                 log(row)

@@ -54,7 +54,7 @@ class CUDABezierRenderer(nn.Module):
         return t_new.view(N, self.steps + 1, 1)
 
     def forward(self, cp_batch, thickness_batch, color_batch, opacity_batch, tau, sigma_edge,
-                edge_offset=0.0):
+                edge_offset=0.0, endpoint_fix=True):
         # (保留原本前向传播的所有代码，包含对 project_strokes_2d 和 rasterize_strokes 的调用)
         # 强制输入对齐到渲染设备（兼容新版 torch 严格的设备检查，防止上游 densify/gvf 产生 CPU 张量）
         cp_batch = cp_batch.to(self.device)
@@ -98,6 +98,11 @@ class CUDABezierRenderer(nn.Module):
         curvature_penalty = 1.0 - cos_theta
         overlap_ratio = 0.10 + 1.0 * curvature_penalty
         sigma_x_px = (L_px / 2.0) * (1.0 + overlap_ratio)
+        # 端点 rect：σ_x = L/2（overlap=0），让切向起点/终点恰好落在端点上，
+        # 这样 rect 边与 cap 半圆在 (0,±r) 相切，端点严丝合缝（圆角矩形端头）。
+        if endpoint_fix:
+            sigma_x_px[:, 0, :] = L_px[:, 0, :] / 2.0
+            sigma_x_px[:, -1, :] = L_px[:, -1, :] / 2.0
 
         N_rect = num_curves * self.steps
         means2d_rect = (mus.reshape(N_rect, 2) * 2.0 - 1.0)
