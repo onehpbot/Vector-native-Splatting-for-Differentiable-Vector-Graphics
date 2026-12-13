@@ -63,7 +63,7 @@ def fit_single_image(target_img, img_name, H, W, lpips_vgg, log_interval=50):
         fitter.cp = torch.nn.Parameter(uniform_init(cfg.INITIAL_CURVES, cfg.DEVICE))
     elif args.init_mode == 'gvf':
         fitter.cp = torch.nn.Parameter(gvf_init(cfg.INITIAL_CURVES, force_field, cfg.DEVICE))
-    renderer = CUDABezierRenderer(H, W, cfg.DEVICE)
+    renderer = CUDABezierRenderer(H, W, cfg.DEVICE, steps=cfg.CURVE_STEPS, adaptive=args.adaptive_sampling)
     optimizer = make_optimizer(fitter, lr=cfg.LR)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.NUM_EPOCHS, eta_min=cfg.LR_MIN)
 
@@ -130,7 +130,10 @@ def fit_single_image(target_img, img_name, H, W, lpips_vgg, log_interval=50):
         current_tau_op = cfg.TAU_OP_START * (cfg.TAU_OP_END / cfg.TAU_OP_START) ** progress
 
         rendered, mu_tensor = renderer(cp, thickness, color, opacity, 0.0, current_sigma,
-                                        edge_offset=args.edge_offset)
+                                        edge_offset=args.edge_offset,
+                                        kernel_type=args.kernel_type,
+                                        blend_mode=args.blend_mode,
+                                        caps=args.endpoint_caps)
         # 保存初始化渲染图（epoch 0，优化前）
         if args.save_init and epoch == 0:
             with torch.no_grad():
@@ -291,7 +294,8 @@ def fit_single_image(target_img, img_name, H, W, lpips_vgg, log_interval=50):
     Image.fromarray((rendered.detach().cpu().numpy() * 255).astype(np.uint8)).save(os.path.join(save_dir, f"{img_name}_render.png"))
     
     svg_path = os.path.join(save_dir, f"{img_name}_vector.svg")
-    export_standard_svg(svg_path, final_cp, final_thickness, final_color, final_opacity, W, H)
+    export_standard_svg(svg_path, final_cp, final_thickness, final_color, final_opacity, W, H,
+                        linecap=('round' if args.endpoint_caps else 'butt'))
 
     # === SVG 一致性两组指标（resvg 栅格化 SVG）===
     # cPSNR/cSSIM = CUDA vs SVG     （方案A：渲染器↔矢量直接误差）
@@ -464,10 +468,27 @@ if __name__ == '__main__':
     parser.add_argument('--edge_offset', type=float, default=0.0,
                         help="APG 中心偏移量：0=曲线中线（默认），0.5=贴在边界上")
 
+    # 组件消融 2×2（{核形状} × {合成规则}）
+    parser.add_argument('--kernel_type', type=int, default=0, choices=[0, 1],
+                        help='核形状：0=VOK 占据核（默认）1=普通各向异性高斯核 σ_v=d/2（BS 风格）')
+    parser.add_argument('--blend_mode', type=int, default=0, choices=[0, 1],
+                        help='合成规则：0=VDR 原语级双层混合（默认）1=splat 级逐核独立混合（复现自累积）')
+
     # σ_edge 退火（渲染锐度）：σ_px = σ·W。不传则用 config 默认 0.002→0.0001。
     # 指数退火：σ(t)=start*(end/start)^(t/T)。越小=笔画边越硬。
     parser.add_argument('--sigma_start', type=float, default=None)
     parser.add_argument('--sigma_end', type=float, default=None)
+
+    # K 采样条数消融：每条曲线离散出的 APG 微元段数（默认=config 32）。
+    # 只改可微光栅化离散密度，SVG 导出不受影响。见 run_K_ablation.sh
+    parser.add_argument('--steps', type=int, default=None,
+                        help="每条曲线的 APG 微元段数 K（默认=config 32）")
+
+    # 组件消融第二批（R5-Q4）：自适应采样 / 端点帽
+    parser.add_argument('--adaptive_sampling', type=int, default=1, choices=[0, 1],
+                        help="1=曲率加权自适应采样（默认）0=均匀采样（消融）")
+    parser.add_argument('--endpoint_caps', type=int, default=1, choices=[0, 1],
+                        help="1=渲染端帽核+SVG round linecap（默认）0=无端帽+SVG butt linecap（消融）")
     
     args = parser.parse_args()
     
@@ -489,6 +510,9 @@ if __name__ == '__main__':
         cfg.SIGMA_START = args.sigma_start
     if args.sigma_end is not None:
         cfg.SIGMA_END = args.sigma_end
+    if args.steps is not None:
+        assert args.steps >= 1, "steps(K) 必须 >= 1"
+        cfg.CURVE_STEPS = args.steps
     if args.lr_min is not None:
         cfg.LR_MIN = args.lr_min
     if args.lambda_opl1 is not None:

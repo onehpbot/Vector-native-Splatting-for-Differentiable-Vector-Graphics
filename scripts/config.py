@@ -17,6 +17,10 @@ class Config:
     INITIAL_CURVES = 128
     RELEASE_INTERVAL = 500
     CURVES_PER_RELEASE = 128
+
+    # 渲染离散：每条曲线的 APG 微元段数 K（K+1 个自适应采样 t + 2 个端帽）。
+    # K 只影响可微光栅化的离散密度，SVG 导出仍是真实贝塞尔路径。消融见 run_K_ablation.sh
+    CURVE_STEPS = 32
     
     # 优化器配置
     NUM_EPOCHS = 5000

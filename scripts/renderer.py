@@ -8,18 +8,25 @@ except ImportError:
     raise
 
 class CUDABezierRenderer(nn.Module):
-    def __init__(self, H, W, device, curve_beta=1.0, fine_M=200):
+    def __init__(self, H, W, device, curve_beta=1.0, fine_M=200, steps=32, adaptive=1):
         super().__init__()
         self.H, self.W = H, W
         self.device = device
         self.curve_beta = curve_beta
         self.fine_M = fine_M
-        self.steps = 32
+        # K：每条曲线离散出的 APG 微元段数（论文 K=32 默认；K+1 个采样 t + 2 端帽）
+        self.steps = steps
+        # 自适应采样开关（组件消融用）：1=曲率加权逆变换采样（默认），0=均匀采样
+        self.adaptive = adaptive
         self.res_tensor = torch.tensor([W, H], dtype=torch.float32, device=device)
 
     def _adaptive_t(self, cp_batch):
         # (保留原本的自适应 t 计算逻辑)
         N = cp_batch.shape[0]
+        if not self.adaptive:
+            # 消融：无自适应采样 → 均匀 t
+            t = torch.linspace(0.0, 1.0, self.steps + 1, device=self.device)
+            return t.view(1, -1, 1).expand(N, -1, -1).contiguous()
         M = self.fine_M
         beta = self.curve_beta
         with torch.no_grad():
@@ -54,7 +61,10 @@ class CUDABezierRenderer(nn.Module):
         return t_new.view(N, self.steps + 1, 1)
 
     def forward(self, cp_batch, thickness_batch, color_batch, opacity_batch, tau, sigma_edge,
-                edge_offset=0.0, endpoint_fix=True):
+                edge_offset=0.0, kernel_type=0, blend_mode=0, caps=1):
+        # caps: 1=渲染端帽核(默认,SVG round) 0=无端帽(消融,配 SVG butt 导出)
+        # kernel_type: 0=VOK 占据核(默认) 1=普通高斯核(σ_v=d/2,组件消融用)
+        # blend_mode:  0=VDR 原语级双层混合(默认) 1=splat 级逐核独立混合(组件消融用)
         # (保留原本前向传播的所有代码，包含对 project_strokes_2d 和 rasterize_strokes 的调用)
         # 强制输入对齐到渲染设备（兼容新版 torch 严格的设备检查，防止上游 densify/gvf 产生 CPU 张量）
         cp_batch = cp_batch.to(self.device)
@@ -98,11 +108,6 @@ class CUDABezierRenderer(nn.Module):
         curvature_penalty = 1.0 - cos_theta
         overlap_ratio = 0.10 + 1.0 * curvature_penalty
         sigma_x_px = (L_px / 2.0) * (1.0 + overlap_ratio)
-        # 端点 rect：σ_x = L/2（overlap=0），让切向起点/终点恰好落在端点上，
-        # 这样 rect 边与 cap 半圆在 (0,±r) 相切，端点严丝合缝（圆角矩形端头）。
-        if endpoint_fix:
-            sigma_x_px[:, 0, :] = L_px[:, 0, :] / 2.0
-            sigma_x_px[:, -1, :] = L_px[:, -1, :] / 2.0
 
         N_rect = num_curves * self.steps
         means2d_rect = (mus.reshape(N_rect, 2) * 2.0 - 1.0)
@@ -117,37 +122,50 @@ class CUDABezierRenderer(nn.Module):
         z_order_ids = torch.arange(num_curves - 1, -1, -1, dtype=torch.int32, device=self.device)
         curve_ids_rect = z_order_ids.view(-1, 1, 1).expand(-1, self.steps, 1).reshape(N_rect, 1)
 
-        t_caps = torch.tensor([0.0, 1.0], device=self.device).view(1, -1, 1)
-        caps_mu = (1-t_caps)**3 * p0 + 3*(1-t_caps)**2 * t_caps * p1 + 3*(1-t_caps)*t_caps**2 * p2 + t_caps**3 * p3
-        dp_caps = 3*(1-t_caps)**2 * (p1 - p0) + 6*(1-t_caps)*t_caps * (p2 - p1) + 3*t_caps**2 * (p3 - p2)
-        if edge_offset != 0.0:
-            dp_caps_n = torch.sqrt(torch.sum(dp_caps**2, dim=-1, keepdim=True) + 1e-8)
-            caps_tang_n = dp_caps / dp_caps_n
-            caps_normals = torch.stack([-caps_tang_n[..., 1], caps_tang_n[..., 0]], dim=-1)
-            caps_shift = caps_normals * (thickness_batch.unsqueeze(1).unsqueeze(1) * edge_offset)
-            caps_mu = caps_mu - caps_shift
-        dp_caps_px = dp_caps * self.res_tensor
-        dp_caps_norm = torch.sqrt(torch.sum(dp_caps_px**2, dim=-1, keepdim=True) + 1e-8)
-        caps_tangents = dp_caps_px / dp_caps_norm
+        if caps:
+            t_caps = torch.tensor([0.0, 1.0], device=self.device).view(1, -1, 1)
+            caps_mu = (1-t_caps)**3 * p0 + 3*(1-t_caps)**2 * t_caps * p1 + 3*(1-t_caps)*t_caps**2 * p2 + t_caps**3 * p3
+            dp_caps = 3*(1-t_caps)**2 * (p1 - p0) + 6*(1-t_caps)*t_caps * (p2 - p1) + 3*t_caps**2 * (p3 - p2)
+            if edge_offset != 0.0:
+                dp_caps_n = torch.sqrt(torch.sum(dp_caps**2, dim=-1, keepdim=True) + 1e-8)
+                caps_tang_n = dp_caps / dp_caps_n
+                caps_normals = torch.stack([-caps_tang_n[..., 1], caps_tang_n[..., 0]], dim=-1)
+                caps_shift = caps_normals * (thickness_batch.unsqueeze(1).unsqueeze(1) * edge_offset)
+                caps_mu = caps_mu - caps_shift
+            dp_caps_px = dp_caps * self.res_tensor
+            dp_caps_norm = torch.sqrt(torch.sum(dp_caps_px**2, dim=-1, keepdim=True) + 1e-8)
+            caps_tangents = dp_caps_px / dp_caps_norm
 
-        N_caps = num_curves * 2
-        means2d_caps = (caps_mu.reshape(N_caps, 2) * 2.0 - 1.0)
-        tangents_caps = caps_tangents.reshape(N_caps, 2)
-        sigma_x_caps = torch.zeros((N_caps, 1), device=self.device)
-        thicknesses_caps = thickness_px.view(-1, 1, 1).expand(-1, 2, 1).reshape(N_caps, 1)
-        colors_caps = color_batch.view(-1, 1, 3).expand(-1, 2, 3).reshape(N_caps, 3)
-        opacity_caps = opacity_batch.view(-1, 1, 1).expand(-1, 2, 1).reshape(N_caps, 1)
-        types_caps = torch.ones((N_caps, 1), dtype=torch.int32, device=self.device)
-        curve_ids_caps = z_order_ids.view(-1, 1, 1).expand(-1, 2, 1).reshape(N_caps, 1)
+            N_caps = num_curves * 2
+            means2d_caps = (caps_mu.reshape(N_caps, 2) * 2.0 - 1.0)
+            tangents_caps = caps_tangents.reshape(N_caps, 2)
+            sigma_x_caps = torch.zeros((N_caps, 1), device=self.device)
+            thicknesses_caps = thickness_px.view(-1, 1, 1).expand(-1, 2, 1).reshape(N_caps, 1)
+            colors_caps = color_batch.view(-1, 1, 3).expand(-1, 2, 3).reshape(N_caps, 3)
+            opacity_caps = opacity_batch.view(-1, 1, 1).expand(-1, 2, 1).reshape(N_caps, 1)
+            types_caps = torch.ones((N_caps, 1), dtype=torch.int32, device=self.device)
+            curve_ids_caps = z_order_ids.view(-1, 1, 1).expand(-1, 2, 1).reshape(N_caps, 1)
 
-        means2d = torch.cat([means2d_rect, means2d_caps], dim=0)
-        tangents_all = torch.cat([tangents_rect, tangents_caps], dim=0)
-        sigma_x_all = torch.cat([sigma_x_rect, sigma_x_caps], dim=0)
-        thicknesses_all = torch.cat([thicknesses_rect, thicknesses_caps], dim=0)
-        colors_all = torch.cat([colors_rect, colors_caps], dim=0)
-        opacities_all = torch.cat([opacity_rect, opacity_caps], dim=0).view(-1)
-        primitive_types = torch.cat([types_rect, types_caps], dim=0)
-        curve_ids = torch.cat([curve_ids_rect, curve_ids_caps], dim=0)
+            means2d = torch.cat([means2d_rect, means2d_caps], dim=0)
+            means2d = means2d.to(self.device)
+            tangents_all = torch.cat([tangents_rect, tangents_caps], dim=0)
+            sigma_x_all = torch.cat([sigma_x_rect, sigma_x_caps], dim=0)
+            thicknesses_all = torch.cat([thicknesses_rect, thicknesses_caps], dim=0)
+            colors_all = torch.cat([colors_rect, colors_caps], dim=0)
+            opacities_all = torch.cat([opacity_rect, opacity_caps], dim=0).view(-1)
+            primitive_types = torch.cat([types_rect, types_caps], dim=0)
+            curve_ids = torch.cat([curve_ids_rect, curve_ids_caps], dim=0)
+
+        else:
+            # 消融：无端帽 —— 只渲染 K 个矩形微元（SVG 导出同步用 butt linecap）
+            means2d = means2d_rect
+            tangents_all = tangents_rect
+            sigma_x_all = sigma_x_rect
+            thicknesses_all = thicknesses_rect
+            colors_all = colors_rect
+            opacities_all = opacity_rect.view(-1)
+            primitive_types = types_rect
+            curve_ids = curve_ids_rect
 
         mu_tensor = mus.reshape(N_rect, 2)
         sigma_edge_px = sigma_edge * self.W
@@ -157,7 +175,8 @@ class CUDABezierRenderer(nn.Module):
 
         xys, depths, radii, num_tiles_hit = project_strokes_2d(
             means2d, tangents_all, sigma_x_all, thicknesses_all,
-            primitive_types, curve_ids, sigma_edge_px, self.H, self.W, tile_bounds)
+            primitive_types, curve_ids, sigma_edge_px, self.H, self.W, tile_bounds,
+            kernel_type=kernel_type)
 
         background = torch.ones(3, dtype=torch.float32, device=self.device)
         final_rgb = rasterize_strokes(
@@ -165,6 +184,7 @@ class CUDABezierRenderer(nn.Module):
             means2d, tangents_all, sigma_x_all, thicknesses_all, colors_all,
             primitive_types, curve_ids, sigma_edge_px,
             self.H, self.W, BLOCK_H=BLOCK_Y, BLOCK_W=BLOCK_X,
-            background=background, opacities=opacities_all)
+            background=background, opacities=opacities_all,
+            kernel_type=kernel_type, blend_mode=blend_mode)
 
         return final_rgb, mu_tensor

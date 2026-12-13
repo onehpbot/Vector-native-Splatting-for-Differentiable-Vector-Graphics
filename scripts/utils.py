@@ -15,7 +15,7 @@ def numpy_bezier(t, p0, p1, p2, p3):
     t = t.reshape(-1, 1)
     return (1-t)**3 * p0 + 3*(1-t)**2 * t * p1 + 3*(1-t)*t**2 * p2 + t**3 * p3
 
-def export_standard_svg(filepath, cp_batch, thickness_batch, color_batch, opacity_batch=None, W=512, H=512):
+def export_standard_svg(filepath, cp_batch, thickness_batch, color_batch, opacity_batch=None, W=512, H=512, linecap="round"):
     svg_content = [
         f'<?xml version="1.0" encoding="UTF-8"?>',
         f'<svg width="{W}" height="{H}" viewBox="0 0 {W} {H}" xmlns="http://www.w3.org/2000/svg">',
@@ -37,7 +37,7 @@ def export_standard_svg(filepath, cp_batch, thickness_batch, color_batch, opacit
             f'stroke-width="{stroke_width:.2f}" '
             f'stroke-opacity="{float(o):.3f}" '
             f'fill="none" '
-            f'stroke-linecap="round" '
+            f'stroke-linecap="{linecap}" '
             f'stroke-linejoin="round" />'
         )
     svg_content.append('</svg>')

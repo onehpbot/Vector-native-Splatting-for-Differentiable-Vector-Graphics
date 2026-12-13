@@ -59,6 +59,12 @@ def main():
             "ref": "GVF_wo",
             "out": "output/_gvf_ablation",
         },
+        "K": {      # run_K_ablation.sh 的输出：output/K_8, K_16, K_32(默认基线), K_64
+            "names": ["K_8", "K_16", "K_32", "K_64"],
+            "dir_fmt": "output/{name}",
+            "ref": "K_32",
+            "out": "output/_K_ablation",
+        },
     }
 
     ap = argparse.ArgumentParser()
@@ -168,7 +174,7 @@ def main():
         for n in names:
             v = finals[n].loc[common_img, "OPT(min)"].values
             opt[n] = (float(v.mean()), sem(v))
-    two_axis = "start_axis" in p  # σ 消融：两轴报告
+    two_axis = "start_axis" in p and any(c in conds for c in p["start_axis"])  # σ 消融：两轴报告（显式 --cond 时预设轴可能不匹配）
 
     # ---------- 画图 ----------
     def _bar(ax, clist, mlist, title):
