@@ -19,12 +19,12 @@ cd Vector-native-Splatting-for-Differentiable-Vector-Graphics
 git clone https://github.com/onehpbot/gsplat.git
 
 cd gsplat
-pip install .[dev]
+pip install -e .
 
 ```
 ### Train
 ```bash
-# Full pipeline with GVF edge guidance
+
 python scripts/main.py \
     --data_dir /path/to/images \
     --exp_name my_experiment \
